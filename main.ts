@@ -794,7 +794,7 @@ function decimate(
 // decimated state unsatisfiable, some committed round contained an error.
 // Roll back to the most recent round, flip its least confident committed
 // cell (the likeliest error), and run the pipeline again from there.
-function solveBig(
+function solveLegacy(
   s: Solver,
   work: Work,
   bpIters: number,
@@ -811,14 +811,52 @@ function solveBig(
     { damp: 0.5, iters: bpIters },
     { damp: 0.85, iters: bpIters + 8 },
   ];
-  let lastGrid: Int8Array | null = null;
-  let lastUnknowns = Infinity;
+  // v2 restructure: race the decimation phase of every config first
+  // (10–50k work each — cheap), then spend the search + repair budget on
+  // the states in order of fewest unknowns. In v1 the phases were
+  // interleaved per config, and one config's repair churn (a single
+  // attempt measured at +104k work, with the residual growing) could
+  // spend the whole cap before the winning damping ever ran: alpha's
+  // i010 is won by the third config (80 unknowns vs 308/361), which v1
+  // never reached. Ties in the race keep config order, so a puzzle whose
+  // configs all decimate alike (practice i008: 152/152/155) follows the
+  // same path v1 took. Repair attempts are capped at 12 per state (the
+  // observed winning run needed 4) so a hopeless state cannot eat the
+  // budget the next state needs.
+  interface RacedState {
+    conf: { damp: number; iters: number };
+    snapshots: RoundSnapshot[];
+    grid: Int8Array;
+    unknowns: number;
+  }
+  const raced: RacedState[] = [];
   for (const conf of configs) {
     if (work.used > work.cap) break;
     s.setGrid(new Int8Array(s.p.w * s.p.h));
     const snapshots: RoundSnapshot[] = [];
-    let r = decimate(s, work, conf.iters, undefined, snapshots, conf.damp);
-    for (let attempt = 0; attempt < 30; attempt++) {
+    const r0 = decimate(s, work, conf.iters, undefined, snapshots, conf.damp);
+    if (r0 === "solved") return "solved";
+    raced.push({
+      conf,
+      snapshots,
+      grid: s.cloneGrid(),
+      unknowns: s.unknowns,
+    });
+    // A small residual is already a winning state: stop the race here so
+    // the shared set budget is not spent re-decimating a puzzle that is
+    // effectively decided (practice i008's first config leaves 152).
+    if (s.unknowns <= 180) break;
+  }
+  raced.sort((a, b) => a.unknowns - b.unknowns);
+  let lastGrid: Int8Array | null = null;
+  let lastUnknowns = Infinity;
+  for (const state of raced) {
+    if (work.used > work.cap) break;
+    const conf = state.conf;
+    const snapshots = state.snapshots;
+    s.setGrid(state.grid);
+    let r = "stuck";
+    for (let attempt = 0; attempt < 12; attempt++) {
       if (r === "solved") return "solved";
       if (r === "budget" || work.used > work.cap) {
         if (s.unknowns < lastUnknowns) {
@@ -918,6 +956,24 @@ function solveBig(
   if (lastGrid && lastUnknowns < s.unknowns) s.setGrid(lastGrid);
   return work.used > work.cap ? "budget" : "stuck";
 }
+
+// All sizes use the v1 pipeline (solveLegacy) with the v2 restructure
+// inside it: decimation raced across configs, search + repair spent on
+// the best residual first, repair attempts capped per state.
+function solveBig(
+  s: Solver,
+  work: Work,
+  bpIters: number,
+  cfg: SearchCfg,
+): string {
+  return solveLegacy(s, work, bpIters, cfg);
+}
+
+// (Earlier v2 drafts tried a belief-guided backtracking search with BP
+// recomputed at every node, per-config budget slices, and a probing-free
+// DFS pre-step; each regressed practice or blew the wall budget — see
+// BUILD-REPORT-V2. The surviving v2 change is the decimation race +
+// best-state-first budget spend inside solveLegacy.)
 
 // ---------- per-puzzle driver ----------
 
