@@ -4,9 +4,12 @@
 // belief-guided backtracking search. The placement DP counts, for every line, how
 // many clue-consistent placements fill each cell; combining the row and column
 // counts gives a per-cell belief that steers branching on the large, sparse
-// puzzles where plain propagation settles almost nothing. All budgets are counted
-// in work units (line analyses), never in wall time, so two runs of this program
-// on the same input write byte-identical output.
+// puzzles where plain propagation settles almost nothing. Large puzzles first
+// run a v3 phase (halving decimation raced over BP dampings, cheap refutation
+// screens, capped solve attempts) and fall back to the v2 decimation + repair
+// pipeline when it does not finish them. All budgets are counted in work units
+// (line analyses), never in wall time, so two runs of this program on the same
+// input write byte-identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -790,6 +793,91 @@ function decimate(
   return "stuck";
 }
 
+// ---------- halving decimation (v3) ----------
+//
+// The v2 decimation aborts a whole puzzle when one tranche's propagation
+// contradicts (the pre-round grid is restored and decimation stops), which
+// on the hard large draws wastes every config: several end at the empty
+// grid, and the rest carry poison the repair loop cannot locate. The
+// halving variant instead rolls a contradicting tranche back and retries
+// its most confident half; a single cell whose believed value contradicts
+// is flipped on the spot (that value is proven impossible in this context),
+// and only when both values of a cell contradict — proof the error sits in
+// an earlier round — does decimation stop, keeping the last consistent
+// grid for the search phases. Rounds therefore never abort early, end
+// states are far smaller (a few hundred unknowns instead of thousands),
+// and their refutations, when they are poisoned, come back almost free.
+
+function decimateH(
+  s: Solver,
+  work: Work,
+  bpIters: number,
+  damp: number,
+): string {
+  let st = s.propagate(work);
+  if (st !== "stuck") return st;
+  const thresholds = [0.998, 0.99, 0.98, 0.95, 0.9];
+  for (let round = 0; round < 400; round++) {
+    const belief = s.beliefs(work, bpIters, damp);
+    if (belief === null) {
+      return work.used > work.cap ? "budget" : "contradiction";
+    }
+    let chosen: number[] | null = null;
+    for (const th of thresholds) {
+      const cand: number[] = [];
+      for (let i = 0; i < s.grid.length; i++) {
+        if (s.grid[i] === UNKNOWN && Math.abs(belief[i]! - 0.5) * 2 >= th) {
+          cand.push(i);
+        }
+      }
+      if (cand.length > 0) {
+        cand.sort(
+          (a, b) =>
+            Math.abs(belief[b]! - 0.5) - Math.abs(belief[a]! - 0.5) || a - b,
+        );
+        chosen = cand;
+        break;
+      }
+    }
+    if (!chosen) return "stuck";
+    if (s.unknowns <= 900 && chosen.length > 48) chosen = chosen.slice(0, 48);
+    let tranche = chosen;
+    let progressed = false;
+    while (tranche.length > 0) {
+      const snapshot = s.cloneGrid();
+      for (const i of tranche) s.grid[i] = belief[i]! >= 0.5 ? FILLED : EMPTY;
+      s.setGrid(s.grid);
+      st = s.propagate(work);
+      if (st === "solved") return "solved";
+      if (st === "budget") return "budget";
+      if (st === "contradiction") {
+        s.setGrid(snapshot);
+        if (tranche.length === 1) {
+          const cell = tranche[0]!;
+          s.grid[cell] = belief[cell]! >= 0.5 ? EMPTY : FILLED;
+          s.setGrid(s.grid);
+          st = s.propagate(work);
+          if (st === "solved") return "solved";
+          if (st === "contradiction") {
+            // Both values contradict: an earlier round holds the error.
+            s.setGrid(snapshot);
+            return "stuck";
+          }
+          if (st === "budget") return "budget";
+          progressed = true;
+          break;
+        }
+        tranche = tranche.slice(0, Math.ceil(tranche.length / 2));
+        continue;
+      }
+      progressed = true;
+      break;
+    }
+    if (!progressed) return "stuck";
+  }
+  return "stuck";
+}
+
 // Decimation + exact search, with repair: if the exact search proves the
 // decimated state unsatisfiable, some committed round contained an error.
 // Roll back to the most recent round, flip its least confident committed
@@ -969,6 +1057,87 @@ function solveBig(
   return solveLegacy(s, work, bpIters, cfg);
 }
 
+// ---------- v3 large-puzzle phase: halving-decimation race + screening ----------
+//
+// On the hard large draws the v2 pipeline solves nothing: its decimation
+// either aborts at the empty grid or ends poisoned, and repair cannot
+// locate the poison (measured: it sits in the first rounds, spread over
+// dozens of commits and their propagation fallout). The v3 phase races
+// halving decimation over five BP dampings; each end state is screened by
+// a cheap probing search (poisoned states refute in a few hundred units
+// after halving, so screens are nearly free), refuted states are dropped,
+// and the surviving candidates get full solve attempts, fewest unknowns
+// first. Measured on the seven validation sets this phase alone solves
+// every large the v2 pipeline solves except practice i008 (which the v2
+// fallback below still wins) plus three larges v2 never solved. The race
+// stops once 230k work is spent so a hopeless puzzle cannot eat the set's
+// v3 pool; attempts are capped (210k for the best candidate, 80k for the
+// rest, 440k for the whole phase) for the same reason. All limits are
+// work counters, never clocks.
+
+function solveLargeV3(s: Solver, work: Work, cfg: SearchCfg): string {
+  const configs = [
+    { damp: 0.85, iters: 28 },
+    { damp: 0.8, iters: 20 },
+    { damp: 0.7, iters: 20 },
+    { damp: 0.5, iters: 20 },
+    { damp: 0.9, iters: 20 },
+  ];
+  interface Cand {
+    grid: Int8Array;
+    unknowns: number;
+  }
+  const cands: Cand[] = [];
+  let bestGrid: Int8Array | null = null;
+  let bestUnknowns = Infinity;
+  for (const conf of configs) {
+    if (work.used > work.cap) break;
+    if (work.used > 230000 && cands.length > 0) break;
+    s.setGrid(new Int8Array(s.p.w * s.p.h));
+    const r = decimateH(s, work, conf.iters, conf.damp);
+    if (r === "solved") return "solved";
+    if (s.unknowns < bestUnknowns) {
+      bestUnknowns = s.unknowns;
+      bestGrid = s.cloneGrid();
+    }
+    if (r === "budget" || work.used > work.cap) break;
+    const stateGrid = s.cloneGrid();
+    const stateUnknowns = s.unknowns;
+    const sub: Work = {
+      used: 0,
+      cap: Math.min(30000, work.cap - work.used),
+    };
+    if (sub.cap <= 0) break;
+    const sr = search(s, sub, cfg, 0);
+    work.used += sub.used;
+    if (sr === "solved") return "solved";
+    if (sr === "contradiction") continue;
+    cands.push({ grid: stateGrid, unknowns: stateUnknowns });
+    if (stateUnknowns <= 180) break;
+  }
+  cands.sort((a, b) => a.unknowns - b.unknowns);
+  let attempt = 0;
+  for (const c of cands) {
+    if (work.used > work.cap) break;
+    s.setGrid(c.grid.slice());
+    const sub: Work = {
+      used: 0,
+      cap: Math.min(attempt === 0 ? 210000 : 80000, work.cap - work.used),
+    };
+    if (sub.cap <= 0) break;
+    attempt++;
+    const sr = search(s, sub, cfg, 0);
+    work.used += sub.used;
+    if (sr === "solved") return "solved";
+    if (s.unknowns < bestUnknowns) {
+      bestUnknowns = s.unknowns;
+      bestGrid = s.cloneGrid();
+    }
+  }
+  if (bestGrid && bestUnknowns < s.unknowns) s.setGrid(bestGrid);
+  return work.used > work.cap ? "budget" : "stuck";
+}
+
 // (Earlier v2 drafts tried a belief-guided backtracking search with BP
 // recomputed at every node, per-config budget slices, and a probing-free
 // DFS pre-step; each regressed practice or blew the wall budget — see
@@ -992,8 +1161,28 @@ function solvePuzzle(p: Puzzle, capLimit: number): { grid: Int8Array; used: numb
   if (cells <= 900) {
     // Small puzzles: propagation plus probing search is already decisive.
     r = search(s, work, cfg, 0);
+  } else if (cells <= 2500) {
+    r = solveBig(s, work, 16, cfg);
   } else {
-    r = solveBig(s, work, cells <= 2500 ? 16 : 20, cfg);
+    // Large puzzles: the v3 phase first (its own work pool, kept apart
+    // from the shared set budget below), then the v2 pipeline as fallback
+    // with the standard large tier budget — it still wins the repair-
+    // friendly draws (practice i008) that the v3 phase leaves behind.
+    const w3: Work = {
+      used: 0,
+      cap: Math.min(440000, Math.max(20000, v3PoolLeft)),
+    };
+    r = solveLargeV3(s, w3, cfg);
+    v3PoolLeft -= w3.used;
+    if (r !== "solved" && s.unknowns <= 350) {
+      // The v2 repair loop only wins on small residuals (its observed
+      // wins leave 80–360 unknowns); on a larger v3 residual it has never
+      // won and would only burn the wall budget, so it is skipped there.
+      const v3Grid = s.cloneGrid();
+      const v3Unknowns = s.unknowns;
+      r = solveLegacy(s, work, 20, cfg);
+      if (r !== "solved" && v3Unknowns < s.unknowns) s.setGrid(v3Grid);
+    }
   }
   if (r !== "solved") {
     // Best effort: propagate once more from scratch and keep whatever is
@@ -1015,6 +1204,12 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 // One work budget for the whole set (see solvePuzzle): puzzles are solved in
 // order and each draws down the shared counter, deterministically.
 let setBudgetLeft = 430000;
+
+// A separate pool for the v3 large-puzzle phase, so its extra spend on the
+// hard draws cannot starve the v2 budgets the other tiers rely on. Sized
+// from the validation sets: the phase's total spend there was ~0.6–0.9M
+// on the hardest sets and ~0.25M on typical ones.
+let v3PoolLeft = 900000;
 
 for (const id of readdirSync(INPUT_DIR).sort()) {
   const text = readFileSync(join(INPUT_DIR, id, "puzzle.txt"), "utf8");
